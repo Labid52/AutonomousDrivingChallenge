@@ -11,13 +11,14 @@ concurrency:
   group: leaderboard
 
 jobs:
-  score:
+  # Fetches the team code, runs the baseline, and lists the planner runs still to do.
+  plan:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pages: read
     outputs:
-      changed: ${{ steps.score.outputs.changed }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,21 +29,83 @@ jobs:
       - run: pip install jinja2
       - id: pages
         uses: actions/configure-pages@v5
-      - name: Score teams (student code runs only inside Docker, without network)
-        id: score
-        run: python leaderboard/score.py site
+      - name: Plan (student code runs only inside Docker, without network)
+        id: plan
+        run: python leaderboard/score.py plan state
         env:
           TEAM_REPOS_TOKEN: ${{ secrets.FINAL }}   # the repo secret is named "final"
           PREVIOUS_RESULTS_URL: ${{ steps.pages.outputs.base_url }}/results.json
+      # Only scores and commit ids: the team code itself never goes into an artifact (this repo is public).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: state
+          path: state/state.json
+          retention-days: 1
+
+  # The planner runs, spread over up to 10 machines with 4 CPUs each.
+  run:
+    needs: plan
+    if: needs.plan.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: state
+          path: state
+      - name: Run this machine's share (student code runs only inside Docker, without network)
+        run: python leaderboard/score.py shard state ${{ matrix.shard }} ${{ strategy.job-total }}
+        env:
+          TEAM_REPOS_TOKEN: ${{ secrets.FINAL }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: state/shard-${{ matrix.shard }}.json
+          retention-days: 1
+
+  # Merges the results and writes the website. A failed machine's runs are retried in the next update.
+  finish:
+    needs: [plan, run]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.finish.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install jinja2
+      - uses: actions/download-artifact@v4
+        with:
+          path: state
+          merge-multiple: true
+      - id: finish
+        run: python leaderboard/score.py finish state site
       - uses: actions/upload-pages-artifact@v3
-        if: steps.score.outputs.changed == 'true'
+        if: steps.finish.outputs.changed == 'true'
         with:
           path: site
 
   # Only deploy when the scores changed: GitHub Pages silently ignores deploys once there are too many.
   deploy:
-    needs: score
-    if: needs.score.outputs.changed == 'true'
+    needs: finish
+    if: needs.finish.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -54,10 +117,10 @@ jobs:
       - id: deploy
         uses: actions/deploy-pages@v4
 
-  # Starts the next run about a minute after this one, so scores update every ~3 minutes.
+  # Starts the next run about a minute after this one.
   # The concurrency group keeps at most one run waiting. To stop: Actions -> Leaderboard -> Disable workflow.
   next:
-    needs: [score, deploy]
+    needs: [plan, run, finish, deploy]
     if: always()
     runs-on: ubuntu-latest
     permissions:

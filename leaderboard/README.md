@@ -8,7 +8,7 @@ Each team has its own private GitHub repo and uploads its code there. About ever
 | `score.py` | Downloads the team repos, runs everything that is new, writes `index.html` and `results.json` |
 | `runner.py` | Runs one simulation inside the sandbox |
 | `Dockerfile` | The sandbox: student code runs here with no network, 2 GB of memory and 1 CPU |
-| `../.github/workflows/leaderboard.yml` | Runs `score.py`, publishes the site, then starts itself again a minute later. An hourly schedule restarts it if the chain ever breaks |
+| `../.github/workflows/leaderboard.yml` | Runs `score.py` in three stages (plan, up to 10 machines running simulations in parallel, finish), publishes the site when scores changed, then starts itself again a minute later. An hourly schedule restarts it if the chain ever breaks |
 
 ## One-time setup
 

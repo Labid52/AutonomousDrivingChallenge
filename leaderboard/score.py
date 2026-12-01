@@ -1,7 +1,10 @@
 """Scores every team's latest code and writes the leaderboard website into <site_dir>.
 Run by .github/workflows/leaderboard.yml; see leaderboard/README.md.
 
-    python leaderboard/score.py <site_dir>
+    python leaderboard/score.py <site_dir>                 # everything on this machine
+    python leaderboard/score.py plan <state_dir>           # the workflow runs these three stages instead
+    python leaderboard/score.py shard <state_dir> <i> <n>
+    python leaderboard/score.py finish <state_dir> <site_dir>
 
 Env: TEAM_REPOS_TOKEN      read access to the private team repos
      PREVIOUS_RESULTS_URL  the last published results.json, so only new (planner, scene) pairs are run
@@ -20,6 +23,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import jinja2
 
@@ -36,14 +40,17 @@ IGNORE = shutil.ignore_patterns(".git", ".github", "training", "results", "frame
 # ---------------------------------------------------------------------------
 # Team code
 # ---------------------------------------------------------------------------
-def fetch(team: str, info: dict, dest: Path):
-    """Clone the team's repo into dest. Returns its commit id, or None if there is nothing to score."""
+def fetch(team: str, info: dict, dest: Path, want: Optional[str] = None):
+    """Clone the team's repo (at commit `want`, else the latest) into dest. Returns the commit id, or None."""
     token = os.environ.get("TEAM_REPOS_TOKEN")
     auth = f"x-access-token:{token}@" if token else ""
     p = subprocess.run(["git", "clone", "--quiet", "--depth", "1", f"https://{auth}github.com/{info['repo']}.git",
                         str(dest)], capture_output=True)
+    if not p.returncode and want:                        # a newer upload arrived since the plan job: go back
+        subprocess.run(["git", "-C", str(dest), "fetch", "--quiet", "--depth", "1", "origin", want], capture_output=True)
+        subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", want], capture_output=True)
     sha = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True)
-    if p.returncode or sha.returncode:                   # no access, or an empty repo
+    if p.returncode or sha.returncode or (want and sha.stdout.strip() != want):   # no access, or an empty repo
         print(f"{team}: nothing to score in {info['repo']}")
         return None
     shutil.rmtree(dest / ".git")                         # the clone URL holds the token
@@ -135,22 +142,66 @@ def previous_results(core: str) -> dict:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def score(site: Path) -> int:
-    """Updates the site; returns how many simulations were run."""
-    core = core_version()
-    cache = previous_results(core)
-    before = json.dumps(cache, sort_keys=True)
-    lists, runs = {}, {}                                 # only what is still current is kept
-    work = Path(tempfile.mkdtemp(prefix="adc_teams_"))
+# A run has three stages, so the planner simulations can be spread over many GitHub machines:
+#   plan   fetch the team code, list the scenes, run the baseline, write state.json with the planner runs to do
+#   shard  (on each machine) fetch the same commits again and run every n-th planner run
+#   finish merge the shard results, write the website
+# Results are keyed "<planner>|<scene source>/<scene>", e.g. "team_7@abc1234|team_3@def5678/fallen_tree".
+MAX_SHARDS = 10
 
+
+def load_teams(work: Path, shas: Optional[dict] = None) -> dict:
     subs = {}
     for team, info in TEAMS.items():
+        if shas is not None and team not in shas:
+            continue
         d = work / team
-        sha = fetch(team, info, d)
+        sha = fetch(team, info, d, shas[team] if shas else None)
         if sha and any(not p.name.lower().startswith("readme") for p in d.iterdir()):   # not just our README
             subs[team] = dict(team=team, kind=info["kind"], dir=d, sha=sha, key=f"{team}@{sha[:7]}",
                               error=prepare(info["kind"], d))
+    return subs
 
+
+def run_keys(keys: list, subs: dict) -> dict:
+    """Runs the given results in parallel on this machine."""
+    def one(k):
+        planner, source = k.split("|")
+        source, scene = source.split("/", 1)
+        p, s = planner.split("@")[0], source.split("@")[0]
+        return safe_run(["run", p, f"upload_{s}" if "@" in source else source, scene],
+                        [subs[t] for t in (p, s) if t in subs])
+    if keys and not UNSAFE:
+        build_image()
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        return dict(zip(keys, pool.map(one, keys)))
+
+
+def needed_teams(keys) -> set:
+    return {part.split("@")[0] for k in keys for part in k.replace("/", "|").split("|") if "@" in part}
+
+
+def layout(st: dict):
+    """subs, scenes, planners and valid scenes, rebuilt from state.json."""
+    subs = {t: dict(team=t, kind=TEAMS[t]["kind"], sha=sha, key=f"{t}@{sha[:7]}", error=st["errors"].get(t))
+            for t, sha in st["shas"].items()}
+    scenes = [("example", None, n) for n in st["lists"]["example"]] + [(PRACTICE, None, n) for n in st["lists"][PRACTICE]]
+    for s in subs.values():
+        if s["kind"] == "scenes" and not s["error"]:
+            scenes += [(s["key"], s, n) for n in st["lists"][s["key"]]]
+    planners = [("baseline", None)] + [(s["key"], s) for s in subs.values() if s["kind"] == "planner" and not s["error"]]
+    valid = [s for s in scenes if is_valid(st["runs"].get(f"baseline|{s[0]}/{s[2]}"))]
+    return subs, scenes, planners, valid
+
+
+def plan(state_dir: Path) -> dict:
+    core = core_version()
+    cache = previous_results(core)
+    before = hashlib.sha256(json.dumps(cache, sort_keys=True).encode()).hexdigest()
+    work = Path(tempfile.mkdtemp(prefix="adc_teams_"))
+    subs = load_teams(work)
+
+    lists = {}
     def scene_list(key, args, sub_list):
         if key not in cache["lists"]:
             if not UNSAFE:
@@ -159,54 +210,81 @@ def score(site: Path) -> int:
         lists[key] = cache["lists"][key]
         return lists[key]
 
-    examples = scene_list("example", ["list", "example"], [])
-    if isinstance(examples, dict):
-        raise SystemExit(f"cannot list the example scenes: {examples['error']}")
-    practice = scene_list(PRACTICE, ["list", PRACTICE], [])
-    if isinstance(practice, dict):
-        raise SystemExit(f"cannot list the practice scenes: {practice['error']}")
-    scenes = [("example", None, n) for n in examples] + [(PRACTICE, None, n) for n in practice]
+    for module in ("example", PRACTICE):
+        if isinstance(scene_list(module, ["list", module], []), dict):
+            raise SystemExit(f"cannot list the {module} scenes: {lists[module]['error']}")
     for s in subs.values():
         if s["kind"] == "scenes" and not s["error"]:
             names = scene_list(s["key"], ["list", f"upload_{s['team']}"], [s])
             if isinstance(names, dict):
                 s["error"] = names["error"]
-            else:
-                scenes += [(s["key"], s, n) for n in names]
-    planners = [("baseline", None)] + [(s["key"], s) for s in subs.values() if s["kind"] == "planner" and not s["error"]]
 
-    def run_all(pairs):
-        todo = [(p, s) for p, s in pairs if f"{p[0]}|{s[0]}/{s[2]}" not in cache["runs"]]
-        if todo and not UNSAFE:
-            build_image()
-        with ThreadPoolExecutor(os.cpu_count()) as pool:
-            done = pool.map(lambda job: safe_run(
-                ["run", job[0][1]["team"] if job[0][1] else "baseline",
-                 f"upload_{job[1][1]['team']}" if job[1][1] else job[1][0], job[1][2]],
-                [x for x in (job[0][1], job[1][1]) if x]), todo)
-            for (p, s), result in zip(todo, done):
-                cache["runs"][f"{p[0]}|{s[0]}/{s[2]}"] = result
-        for p, s in pairs:
-            runs[f"{p[0]}|{s[0]}/{s[2]}"] = cache["runs"][f"{p[0]}|{s[0]}/{s[2]}"]
-        return len(todo)
-
-    count = run_all([(planners[0], s) for s in scenes])             # baseline first: which scenes are valid
-    valid = [s for s in scenes if is_valid(runs.get(f"baseline|{s[0]}/{s[2]}"))]
-    count += run_all([(p, s) for p in planners[1:] for s in valid])
+    st: dict = dict(core=core, before=before, lists=lists, runs={},
+              shas={t: s["sha"] for t, s in subs.items()}, errors={t: s["error"] for t, s in subs.items()})
+    _, scenes, planners, _ = layout(st)
+    base = [f"baseline|{s[0]}/{s[2]}" for s in scenes]   # baseline first: it decides which scenes are valid
+    new = [k for k in base if k not in cache["runs"]]
+    cache["runs"].update(run_keys(new, subs))
+    st["runs"] = {k: cache["runs"][k] for k in base}
     shutil.rmtree(work, ignore_errors=True)
 
+    _, scenes, planners, valid = layout(st)
+    for k in (f"{p[0]}|{s[0]}/{s[2]}" for p in planners[1:] for s in valid):
+        st["runs"][k] = cache["runs"].get(k)
+    st["todo"] = [k for k, v in st["runs"].items() if v is None]
+    st["baseline_runs"] = len(new)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "state.json").write_text(json.dumps(st))
+    shards = list(range(min(MAX_SHARDS, -(-len(st["todo"]) // 4))))   # >= about 4 runs per 4-CPU machine
+    output(shards=json.dumps(shards))
+    print(f"plan: {len(new)} baseline runs done, {len(st['todo'])} planner runs over {len(shards)} machines")
+    return st
+
+
+def shard(state_dir: Path, i: int, n: int) -> None:
+    st = json.loads((state_dir / "state.json").read_text())
+    mine = st["todo"][i::n]
+    work = Path(tempfile.mkdtemp(prefix="adc_teams_"))
+    subs = load_teams(work, {t: sha for t, sha in st["shas"].items() if t in needed_teams(mine)})
+    mine = [k for k in mine if needed_teams([k]) <= subs.keys()]   # a team repo we can't fetch: retried next run
+    (state_dir / f"shard-{i}.json").write_text(json.dumps(run_keys(mine, subs)))
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"shard {i}/{n}: ran {len(mine)} simulations")
+
+
+def finish(state_dir: Path, site: Path) -> bool:
+    st = json.loads((state_dir / "state.json").read_text())
+    for f in state_dir.glob("shard-*.json"):
+        st["runs"].update(json.loads(f.read_text()))
+    missing = [k for k, v in st["runs"].items() if v is None]   # a machine failed: scored again next run
+    data = {"core": st["core"], "lists": st["lists"], "runs": {k: v for k, v in st["runs"].items() if v is not None},
+            "status": {t: [sha, st["errors"][t]] for t, sha in st["shas"].items()}}
+    for k in missing:
+        st["runs"][k] = {"score": 0.0, "error": "not scored yet: retried in the next update"}
+    subs, scenes, planners, valid = layout(st)
     site.mkdir(parents=True, exist_ok=True)
-    data = {"core": core, "lists": lists, "runs": runs,
-            "status": {t: [s["sha"], s["error"]] for t, s in subs.items()}}
     (site / "results.json").write_text(json.dumps(data))
-    (site / "index.html").write_text(render(subs, scenes, valid, planners, runs))
+    (site / "index.html").write_text(render(subs, scenes, valid, planners, st["runs"]))
     # GitHub Pages silently drops deploys when there are too many, so the workflow deploys only on a change.
-    changed = json.dumps(data, sort_keys=True) != before
+    changed = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() != st["before"]
+    output(changed=str(changed).lower())
+    print(f"{len(valid)} valid scenes, {len(planners) - 1} planner teams, {len(missing)} missing; changed={changed}")
+    return changed
+
+
+def output(**values) -> None:
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-            f.write(f"changed={str(changed).lower()}\n")
-    print(f"ran {count} simulations; {len(valid)} valid scenes, {len(planners) - 1} planner teams; changed={changed}")
-    return count
+            f.writelines(f"{k}={v}\n" for k, v in values.items())
+
+
+def score(site: Path) -> int:
+    """All three stages on this machine (used by the test). Returns how many simulations were run."""
+    state_dir = Path(tempfile.mkdtemp(prefix="adc_state_"))
+    st = plan(state_dir)
+    shard(state_dir, 0, 1)
+    finish(state_dir, site)
+    return st["baseline_runs"] + len(st["todo"])
 
 
 def is_valid(r) -> bool:
@@ -388,4 +466,12 @@ footer{color:var(--muted);font-size:13px;padding:10px 0 40px}
 
 
 if __name__ == "__main__":
-    score(Path(sys.argv[1]))
+    stage, *args = sys.argv[1:]
+    if stage == "plan":
+        plan(Path(args[0]))
+    elif stage == "shard":
+        shard(Path(args[0]), int(args[1]), int(args[2]))
+    elif stage == "finish":
+        finish(Path(args[0]), Path(args[1]))
+    else:
+        score(Path(stage))

@@ -30,7 +30,7 @@ score.TEAMS = {"team_1": {"kind": "scenes", "repo": "x/1"}, "team_2": {"kind": "
                "team_3": {"kind": "scenes", "repo": "x/3"}, "team_7": {"kind": "planner", "repo": "x/7"}}
 
 
-def fake_fetch(team, info, dest):
+def fake_fetch(team, info, dest, want=None):
     if not (tmp / team).exists():
         return None
     shutil.copytree(tmp / team, dest)
@@ -56,5 +56,20 @@ assert "non-empty STUDENT_SCENARIOS" in page and "waiting for the first upload" 
 os.environ["PREVIOUS_RESULTS_URL"] = (site / "results.json").as_uri()
 os.environ["GITHUB_OUTPUT"] = str(site / "out.txt")
 assert score.score(site) == 0                               # nothing changed: nothing re-run
-assert (site / "out.txt").read_text() == "changed=false\n"   # ... and nothing to deploy
+assert (site / "out.txt").read_text() == "shards=[]\nchanged=false\n"   # ... no machines, nothing to deploy
+# The workflow's way: plan, then planner runs split over 3 machines, one of which fails.
+del os.environ["PREVIOUS_RESULTS_URL"], os.environ["GITHUB_OUTPUT"]
+state, site2 = tmp / "state", tmp / "site2"
+assert len(score.plan(state)["todo"]) == 5
+score.shard(state, 0, 3)
+score.shard(state, 2, 3)                                    # machine 1 of 3 never reports back
+assert score.finish(state, site2)
+partial = json.loads((site2 / "results.json").read_text())["runs"]
+assert len(partial) == 10 - len(range(1, 5, 3))             # its runs are left out, so the next update retries them
+assert "not scored yet" in (site2 / "index.html").read_text()
+score.shard(state, 1, 3)
+score.finish(state, site2)
+def no_timing(runs):                                        # plan() timing differs between any two runs
+    return {k: {f: v for f, v in r.items() if f != "plan_ms_avg"} for k, r in runs.items()}
+assert no_timing(json.loads((site2 / "results.json").read_text())["runs"]) == no_timing(results["runs"])
 print(f"OK: team_7 on my_crosswalk = {crosswalk:.1f}")
