@@ -60,7 +60,8 @@ assert score.score(site) == 5                               # no new scores, but
 assert (site / "out.txt").read_text() == "shards=[0, 1]\nchanged=true\n"
 videos = json.loads((site / "results.json").read_text())["videos"]
 assert len(videos) == 5 and all(not v.get("error") for v in videos.values())
-assert len(list((site / "videos").glob("*.mp4"))) == 5 and (site / "videos.html").read_text().count("<video") == 5
+assert len(list((site / "videos").glob("*.mp4"))) == 5 and (site / "videos.html").read_text().count("<video") == 5 + 4
+assert "Hardest scenes" in (site / "videos.html").read_text()   # the 4 lowest-scoring scenes, shown again on top
 assert score.score(site) == 0                               # nothing changed: nothing re-run
 assert (site / "out.txt").read_text().endswith("shards=[]\nchanged=false\n")   # ... no machines, nothing to deploy
 # A new score is published: the new site must bring the earlier videos along (downloaded from the live site).

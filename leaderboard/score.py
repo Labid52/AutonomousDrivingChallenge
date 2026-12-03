@@ -153,6 +153,7 @@ def previous_results(core: str) -> dict:
 # Results are keyed "<planner>|<scene source>/<scene>", e.g. "team_7@abc1234|team_3@def5678/fallen_tree".
 MAX_SHARDS = 10
 MAX_VIDEO_BYTES = 50_000_000
+HARDEST, HARDEST_SHOWN = "Hardest scenes (lowest score by any planner)", 4
 # Videos: every scene is also run once with the leading planner (from the previous update) and saved as a video.
 # results.json keeps "videos": {"<leader>|<source>/<scene>": result}; the files live on the site under videos/.
 
@@ -352,15 +353,23 @@ def is_valid(r) -> bool:
 
 def render_videos(subs, scenes, st, videos) -> str:
     leader = st["leader"]
+    _, _, planners, valid = layout(st)
+    worst = {f"{s[0]}/{s[2]}": min(st["runs"][f"{p}|{s[0]}/{s[2]}"]["score"] for p, _ in planners[1:])
+             for s in valid if s[0] != PRACTICE} if len(planners) > 1 else {}
+    hardest = sorted([s for s in valid if f"{s[0]}/{s[2]}" in worst],
+                     key=lambda s: worst[f"{s[0]}/{s[2]}"])[:HARDEST_SHOWN]
     groups: dict = {}
-    for skey, ssub, n in scenes:
+    for skey, ssub, n in hardest + scenes:
         k = f"{leader}|{skey}/{n}"
         group = ssub["team"] if ssub else "Practice scene (not counted)" if skey == PRACTICE else "Baseline scenes"
+        if len(groups.get(HARDEST, [])) < len(hardest):
+            group = HARDEST
         groups.setdefault(group, []).append({
             "name": n, "file": video_name(k), "result": videos.get(k),
-            "valid": is_valid(st["runs"].get(f"baseline|{skey}/{n}"))})
+            "valid": is_valid(st["runs"].get(f"baseline|{skey}/{n}")),
+            "team": ssub["team"] if ssub else None, "worst": worst.get(f"{skey}/{n}")})
     return jinja2.Environment(autoescape=True).from_string(VIDEO_PAGE).render(
-        style=STYLE, leader=leader.replace("@", " ") if leader else None, groups=groups)
+        style=STYLE, leader=leader.replace("@", " ") if leader else None, groups=groups, hardest=HARDEST)
 
 
 def render(subs, scenes, valid, planners, runs) -> str:
@@ -555,7 +564,7 @@ VIDEO_PAGE = """<!doctype html>
 </div></header>
 <main class="wrap">{% for group, items in groups.items() %}
 <section><h2>{{ group }}</h2><div class="vids">{% for v in items %}
-  <div class="card vid" id="{{ v.file[:-4] }}"><h3>{{ v.name }}{% if not v.valid %} <span class="tag">invalid: the baseline fails it</span>{% endif %}</h3>
+  <div class="card vid"{% if group != hardest %} id="{{ v.file[:-4] }}"{% endif %}><h3>{{ v.name }}{% if group == hardest %} <small class="wait">by {{ v.team or 'baseline' }} · lowest planner score {{ '%.1f'|format(v.worst) }}</small>{% endif %}{% if not v.valid %} <span class="tag">invalid: the baseline fails it</span>{% endif %}</h3>
   {% if v.result and not v.result.error %}<video controls preload="metadata" src="videos/{{ v.file }}"></video>
   <p>{{ v.result.end_reason }} · {{ '%.1f'|format(v.result.score) }} points{% if v.result.collision or v.result.road_departure %} · <span class="bad">✕ crash</span>{% endif %}</p>
   {% elif v.result %}<p class="bad">No video: {{ v.result.error }}</p>{% else %}<p>Being filmed, check back in a few minutes.</p>{% endif %}
