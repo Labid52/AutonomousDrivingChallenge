@@ -79,7 +79,7 @@ def build_image():
     subprocess.run(["docker", "build", "-t", IMAGE, str(HERE)], check=True)
 
 
-def run_job(args, subs=()):
+def run_job(args, subs=(), out: Optional[Path] = None):
     """Copy the project + the given team code into a temp dir, run runner.py there, return its JSON."""
     ws = Path(tempfile.mkdtemp(prefix="adc_"))
     try:
@@ -91,11 +91,15 @@ def run_job(args, subs=()):
             else:
                 shutil.copy(s["dir"] / "scenes.py", ws / "scenarios" / f"upload_{s['team']}.py")
         cmd = ["python", "leaderboard/runner.py", *args]
+        if out:                                          # the video goes to out/video.mp4
+            out.chmod(0o777)
+            cmd.append(str(out / "video.mp4") if UNSAFE else "/out/video.mp4")
         if UNSAFE:
             cmd[0] = sys.executable
         else:
             cmd = ["docker", "run", "--rm", "--network", "none", "--memory", "2g", "--cpus", "1",
                    "--pids-limit", "256", "--user", "65534", "--read-only", "--tmpfs", "/tmp",
+                   *(["-v", f"{out}:/out"] if out else []),
                    "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{ws}:/work:ro", "-w", "/work",
                    IMAGE, "timeout", str(RUN_TIMEOUT_S), *cmd]
         env = {k: v for k, v in os.environ.items() if k != "TEAM_REPOS_TOKEN"}
@@ -110,9 +114,9 @@ def run_job(args, subs=()):
         shutil.rmtree(ws, ignore_errors=True)
 
 
-def safe_run(args, subs=()):
+def safe_run(args, subs=(), out: Optional[Path] = None):
     try:
-        return run_job(args, subs)
+        return run_job(args, subs, out)
     except Exception as e:
         return {"score": 0.0, "error": str(e)}
 
@@ -148,6 +152,9 @@ def previous_results(core: str) -> dict:
 #   finish merge the shard results, write the website
 # Results are keyed "<planner>|<scene source>/<scene>", e.g. "team_7@abc1234|team_3@def5678/fallen_tree".
 MAX_SHARDS = 10
+MAX_VIDEO_BYTES = 50_000_000
+# Videos: every scene is also run once with the leading planner (from the previous update) and saved as a video.
+# results.json keeps "videos": {"<leader>|<source>/<scene>": result}; the files live on the site under videos/.
 
 
 def load_teams(work: Path, shas: Optional[dict] = None) -> dict:
@@ -163,14 +170,31 @@ def load_teams(work: Path, shas: Optional[dict] = None) -> dict:
     return subs
 
 
-def run_keys(keys: list, subs: dict) -> dict:
-    """Runs the given results in parallel on this machine."""
+def video_name(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:16] + ".mp4"      # scene names are student input
+
+
+def run_keys(keys: list, subs: dict, video_dir: Optional[Path] = None) -> dict:
+    """Runs the given results in parallel on this machine. With video_dir, also saves each run's video there."""
     def one(k):
         planner, source = k.split("|")
         source, scene = source.split("/", 1)
         p, s = planner.split("@")[0], source.split("@")[0]
-        return safe_run(["run", p, f"upload_{s}" if "@" in source else source, scene],
-                        [subs[t] for t in (p, s) if t in subs])
+        args = [p, f"upload_{s}" if "@" in source else source, scene]
+        team_code = [subs[t] for t in (p, s) if t in subs]
+        if video_dir is None:
+            return safe_run(["run", *args], team_code)
+        out = Path(tempfile.mkdtemp(prefix="adc_video_"))
+        try:
+            r = safe_run(["video", *args], team_code, out)
+            f = out / "video.mp4"
+            if not r.get("error") and (not f.is_file() or f.is_symlink() or f.stat().st_size > MAX_VIDEO_BYTES):
+                r = {"score": 0.0, "error": "no video was written"}
+            if not r.get("error"):
+                shutil.move(f, video_dir / video_name(k))
+            return r
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
     if keys and not UNSAFE:
         build_image()
     with ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -233,40 +257,74 @@ def plan(state_dir: Path) -> dict:
         st["runs"][k] = cache["runs"].get(k)
     st["todo"] = [k for k, v in st["runs"].items() if v is None]
     st["baseline_runs"] = len(new)
+    leader = cache.get("leader") if cache.get("leader") in [p[0] for p in planners] else None
+    st["leader"] = leader
+    st["videos"] = {f"{leader}|{s[0]}/{s[2]}": cache.get("videos", {}).get(f"{leader}|{s[0]}/{s[2]}")
+                    for s in scenes} if leader else {}
+    st["video_todo"] = [k for k, v in st["videos"].items() if v is None]
+    st["site_url"] = os.environ.get("PREVIOUS_RESULTS_URL", "").rsplit("/", 1)[0] + "/"
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / "state.json").write_text(json.dumps(st))
-    shards = list(range(min(MAX_SHARDS, -(-len(st["todo"]) // 4))))   # >= about 4 runs per 4-CPU machine
+    jobs = len(st["todo"]) + len(st["video_todo"])
+    shards = list(range(min(MAX_SHARDS, -(-jobs // 4))))   # >= about 4 runs per 4-CPU machine
     output(shards=json.dumps(shards))
-    print(f"plan: {len(new)} baseline runs done, {len(st['todo'])} planner runs over {len(shards)} machines")
+    print(f"plan: {len(new)} baseline runs done, {len(st['todo'])} planner runs and "
+          f"{len(st['video_todo'])} videos over {len(shards)} machines")
     return st
 
 
 def shard(state_dir: Path, i: int, n: int) -> None:
     st = json.loads((state_dir / "state.json").read_text())
-    mine = st["todo"][i::n]
+    mine, videos = st["todo"][i::n], st["video_todo"][i::n]
     work = Path(tempfile.mkdtemp(prefix="adc_teams_"))
-    subs = load_teams(work, {t: sha for t, sha in st["shas"].items() if t in needed_teams(mine)})
+    subs = load_teams(work, {t: sha for t, sha in st["shas"].items() if t in needed_teams(mine + videos)})
     mine = [k for k in mine if needed_teams([k]) <= subs.keys()]   # a team repo we can't fetch: retried next run
-    (state_dir / f"shard-{i}.json").write_text(json.dumps(run_keys(mine, subs)))
+    videos = [k for k in videos if needed_teams([k]) <= subs.keys()]
+    (state_dir / "videos").mkdir(exist_ok=True)
+    runs = run_keys(mine, subs)                  # one after the other, so the plan() timings stay fair
+    made = run_keys(videos, subs, state_dir / "videos")
+    (state_dir / f"shard-{i}.json").write_text(json.dumps({"runs": runs, "videos": made}))
     shutil.rmtree(work, ignore_errors=True)
-    print(f"shard {i}/{n}: ran {len(mine)} simulations")
+    print(f"shard {i}/{n}: ran {len(mine)} simulations and {len(videos)} videos")
 
 
 def finish(state_dir: Path, site: Path) -> bool:
     st = json.loads((state_dir / "state.json").read_text())
     for f in state_dir.glob("shard-*.json"):
-        st["runs"].update(json.loads(f.read_text()))
+        shard_out = json.loads(f.read_text())
+        st["runs"].update(shard_out["runs"])
+        st["videos"].update(shard_out["videos"])
     missing = [k for k, v in st["runs"].items() if v is None]   # a machine failed: scored again next run
     data = {"core": st["core"], "lists": st["lists"], "runs": {k: v for k, v in st["runs"].items() if v is not None},
             "status": {t: [sha, st["errors"][t]] for t, sha in st["shas"].items()}}
     for k in missing:
         st["runs"][k] = {"score": 0.0, "error": "not scored yet: retried in the next update"}
     subs, scenes, planners, valid = layout(st)
-    site.mkdir(parents=True, exist_ok=True)
-    (site / "results.json").write_text(json.dumps(data))
-    (site / "index.html").write_text(render(subs, scenes, valid, planners, st["runs"]))
+    counted = [s for s in valid if s[0] != PRACTICE]
+    totals = {p: sum(st["runs"][f"{p}|{s[0]}/{s[2]}"]["score"] for s in counted) for p, _ in planners[1:]}
+    data["leader"] = max(totals, key=totals.__getitem__) if totals else None   # the next update makes its videos
+    data["videos"] = {k: v for k, v in st["videos"].items() if v is not None}
     # GitHub Pages silently drops deploys when there are too many, so the workflow deploys only on a change.
     changed = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() != st["before"]
+    site.mkdir(parents=True, exist_ok=True)
+    if changed:                                  # a deploy replaces the whole site: bring the older videos along
+        (site / "videos").mkdir(exist_ok=True)
+        for k, v in list(data["videos"].items()):
+            new, dest = state_dir / "videos" / video_name(k), site / "videos" / video_name(k)
+            if v.get("error") or dest.exists():
+                continue
+            try:
+                if new.exists():
+                    shutil.copy(new, dest)
+                else:
+                    with urllib.request.urlopen(st["site_url"] + "videos/" + video_name(k), timeout=60) as r:
+                        dest.write_bytes(r.read())
+            except Exception as e:
+                print(f"video {k} lost ({e}); made again in the next update")
+                del data["videos"][k]
+    (site / "results.json").write_text(json.dumps(data))
+    (site / "index.html").write_text(render(subs, scenes, valid, planners, st["runs"]))
+    (site / "videos.html").write_text(render_videos(subs, scenes, st, data["videos"]))
     output(changed=str(changed).lower())
     print(f"{len(valid)} valid scenes, {len(planners) - 1} planner teams, {len(missing)} missing; changed={changed}")
     return changed
@@ -284,12 +342,25 @@ def score(site: Path) -> int:
     st = plan(state_dir)
     shard(state_dir, 0, 1)
     finish(state_dir, site)
-    return st["baseline_runs"] + len(st["todo"])
+    return st["baseline_runs"] + len(st["todo"]) + len(st["video_todo"])
 
 
 def is_valid(r) -> bool:
     """A scene counts only if the baseline reaches the goal without collision or leaving the road."""
     return bool(r and r.get("completed") and not r.get("collision") and not r.get("road_departure"))
+
+
+def render_videos(subs, scenes, st, videos) -> str:
+    leader = st["leader"]
+    groups: dict = {}
+    for skey, ssub, n in scenes:
+        k = f"{leader}|{skey}/{n}"
+        group = ssub["team"] if ssub else "Practice scene (not counted)" if skey == PRACTICE else "Baseline scenes"
+        groups.setdefault(group, []).append({
+            "name": n, "file": video_name(k), "result": videos.get(k),
+            "valid": is_valid(st["runs"].get(f"baseline|{skey}/{n}"))})
+    return jinja2.Environment(autoescape=True).from_string(VIDEO_PAGE).render(
+        style=STYLE, leader=leader.replace("@", " ") if leader else None, groups=groups)
 
 
 def render(subs, scenes, valid, planners, runs) -> str:
@@ -327,14 +398,11 @@ def render(subs, scenes, valid, planners, runs) -> str:
     status = [dict(team=t, kind=i["kind"], repo=i["repo"], sha=subs[t]["sha"][:7] if t in subs else "",
                    error=subs[t]["error"] if t in subs else "no code uploaded yet") for t, i in TEAMS.items()]
     return jinja2.Environment(autoescape=True).from_string(PAGE).render(
-        valid=valid, shown=shown, practice=PRACTICE, planner_rows=planner_rows, scene_rows=scene_rows, status=status,
+        style=STYLE, valid=valid, shown=shown, practice=PRACTICE, planner_rows=planner_rows, scene_rows=scene_rows, status=status,
         repo=os.environ.get("GITHUB_REPOSITORY"), updated=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
 
 
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="60"><title>Driving Challenge Leaderboard</title>
-<style>
+STYLE = """<style>
 :root{--bg:#f4f6fa;--card:#fff;--ink:#14181f;--muted:#5d6675;--line:#e3e7ee;--accent:#2f6fed;--bad:#c62828;
  --hero1:#14213d;--hero2:#2f6fed;--heat-l:88%;--heat-s:75%;--gold:#e9b824;--silver:#a7b0bc;--bronze:#c98a52}
 @media (prefers-color-scheme:dark){:root{--bg:#0f131a;--card:#171c25;--ink:#e8ecf2;--muted:#98a2b3;--line:#273041;
@@ -391,7 +459,13 @@ th.scene small{display:block;font-weight:400;opacity:.8}
 .st code{font-size:12px;color:var(--muted)}.wait{color:var(--muted);font-size:13px}
 footer{color:var(--muted);font-size:13px;padding:10px 0 40px}
 @media (max-width:600px){header{padding:24px 0 20px}.stats div{min-width:0;flex:1}th,td{padding:7px 6px}}
-</style></head><body>
+</style>
+"""
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="60"><title>Driving Challenge Leaderboard</title>
+{{ style|safe }}</head><body>
 <header><div class="wrap">
   <p class="eyebrow">Final project leaderboard</p>
   <h1>Autonomous Driving Challenge</h1>
@@ -401,7 +475,7 @@ footer{color:var(--muted);font-size:13px;padding:10px 0 40px}
     <div><b>{{ planner_rows|length - 1 }}</b><span>planning teams scored</span></div>
     <div><b>{{ scene_rows|rejectattr('reference')|list|length }}</b><span>scene teams scored</span></div>
   </div>
-  <nav><a href="#planning">Trajectory Planning</a><a href="#scenes">Scene Generation</a><a href="#status">Team status</a>
+  <nav><a href="#planning">Trajectory Planning</a><a href="#scenes">Scene Generation</a><a href="#status">Team status</a><a href="videos.html">Simulation videos</a>
   {% if repo %}<a href="https://github.com/{{ repo }}#7-submitting-your-code-and-the-leaderboard">Rules &amp; how to submit</a>{% endif %}</nav>
 </div></header>
 
@@ -462,6 +536,32 @@ footer{color:var(--muted);font-size:13px;padding:10px 0 40px}
 </section>
 </main>
 <footer class="wrap">Scores come from the simulator only, using what the car actually did. Only each team's latest upload counts.</footer>
+</body></html>"""
+
+
+VIDEO_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulation Videos</title>{{ style|safe }}
+<style>.vids{display:grid;gap:14px}
+.vid{padding:12px 14px}.vid h3{margin:0 0 6px;font-size:16px}.vid video{width:100%;border-radius:8px;background:#000;aspect-ratio:1650/760}
+.vid p{margin:6px 0 0;font-size:13px;color:var(--muted)}</style>
+</head><body>
+<header><div class="wrap">
+  <p class="eyebrow">Final project leaderboard</p>
+  <h1>Simulation videos</h1>
+  <p class="sub">{% if leader %}Every scene, driven by the top-ranked planner: {{ leader.split(' ')[0] }} ({{ leader.split(' ')[1] }}).{% else %}The videos appear after the next update.{% endif %}
+  New scenes and a new top planner are filmed within about 10 minutes.</p>
+  <nav style="margin-top:18px"><a href="index.html">← Back to the leaderboard</a></nav>
+</div></header>
+<main class="wrap">{% for group, items in groups.items() %}
+<section><h2>{{ group }}</h2><div class="vids">{% for v in items %}
+  <div class="card vid" id="{{ v.file[:-4] }}"><h3>{{ v.name }}{% if not v.valid %} <span class="tag">invalid: the baseline fails it</span>{% endif %}</h3>
+  {% if v.result and not v.result.error %}<video controls preload="metadata" src="videos/{{ v.file }}"></video>
+  <p>{{ v.result.end_reason }} · {{ '%.1f'|format(v.result.score) }} points{% if v.result.collision or v.result.road_departure %} · <span class="bad">✕ crash</span>{% endif %}</p>
+  {% elif v.result %}<p class="bad">No video: {{ v.result.error }}</p>{% else %}<p>Being filmed, check back in a few minutes.</p>{% endif %}
+  </div>{% endfor %}</div></section>{% endfor %}
+</main>
+<footer class="wrap">Videos play at real speed. Left: the car's own view; middle: the map; right: what the planner decided and the live score.</footer>
 </body></html>"""
 
 

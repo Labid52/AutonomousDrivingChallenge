@@ -42,7 +42,7 @@ jobs:
           path: state/state.json
           retention-days: 1
 
-  # The planner runs, spread over up to 10 machines with 4 CPUs each.
+  # The planner runs and the videos, spread over up to 10 machines with 4 CPUs each.
   run:
     needs: plan
     if: needs.plan.outputs.shards != '[]'
@@ -72,7 +72,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: shard-${{ matrix.shard }}
-          path: state/shard-${{ matrix.shard }}.json
+          path: |
+            state/shard-${{ matrix.shard }}.json
+            state/videos/
           retention-days: 1
 
   # Merges the results and writes the website. A failed machine's runs are retried in the next update.

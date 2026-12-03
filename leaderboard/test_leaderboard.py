@@ -53,10 +53,21 @@ scene_table = page.split('id="scenes"')[1]
 assert "baseline<small>reference</small>" in scene_table and 'class="rank r1">1<' in scene_table and "rank r2" not in scene_table
 assert "non-empty STUDENT_SCENARIOS" in page and "waiting for the first upload" in page
 
+assert results["leader"] == "team_7@abcdef1" and "being filmed" not in (site / "videos.html").read_text()
 os.environ["PREVIOUS_RESULTS_URL"] = (site / "results.json").as_uri()
 os.environ["GITHUB_OUTPUT"] = str(site / "out.txt")
+assert score.score(site) == 5                               # no new scores, but the leader's 5 videos are made
+assert (site / "out.txt").read_text() == "shards=[0, 1]\nchanged=true\n"
+videos = json.loads((site / "results.json").read_text())["videos"]
+assert len(videos) == 5 and all(not v.get("error") for v in videos.values())
+assert len(list((site / "videos").glob("*.mp4"))) == 5 and (site / "videos.html").read_text().count("<video") == 5
 assert score.score(site) == 0                               # nothing changed: nothing re-run
-assert (site / "out.txt").read_text() == "shards=[]\nchanged=false\n"   # ... no machines, nothing to deploy
+assert (site / "out.txt").read_text().endswith("shards=[]\nchanged=false\n")   # ... no machines, nothing to deploy
+# A new score is published: the new site must bring the earlier videos along (downloaded from the live site).
+old = json.loads((site / "results.json").read_text())
+del old["runs"]["team_7@abcdef1|example/lead_vehicle_brakes"]
+(site / "results.json").write_text(json.dumps(old))
+assert score.score(tmp / "site3") == 1 and len(list((tmp / "site3/videos").glob("*.mp4"))) == 5
 # The workflow's way: plan, then planner runs split over 3 machines, one of which fails.
 del os.environ["PREVIOUS_RESULTS_URL"], os.environ["GITHUB_OUTPUT"]
 state, site2 = tmp / "state", tmp / "site2"
